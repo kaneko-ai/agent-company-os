@@ -6,11 +6,14 @@ decoding, binary/non-UTF-8 file skipping, and non-following symlink traversal.
 
 from __future__ import annotations
 
+import codecs
+import errno
 import json
 import os
 import re
-from pathlib import Path
-from typing import Any
+import stat
+from pathlib import Path, PurePosixPath
+from typing import Any, BinaryIO
 
 from . import cfo_guard, event_queue
 
@@ -44,6 +47,10 @@ DEFAULT_VERDICT_CANDIDATES = (
     "reviews/inspector_verdict.json",
     "inspector_verdict.json",
 )
+MAX_INLINE_READ_BYTES = 2 * 1024 * 1024
+READ_CHUNK_BYTES = 64 * 1024
+_LINE_BREAK_CHARS = ("\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+_LINE_BREAK_STR = "\r" + "".join(_LINE_BREAK_CHARS)
 
 
 class WorkspaceError(ValueError):
@@ -88,18 +95,29 @@ def _build_opsec_rules() -> list[tuple[str, re.Pattern[str]]]:
     ]
 
 
+def _scan_opsec_line(
+    rel_label: str,
+    line_no: int,
+    line: str,
+    rules: list[tuple[str, re.Pattern[str]]],
+) -> list[str]:
+    hits: list[str] = []
+    for rule_name, pattern in rules:
+        for match in pattern.finditer(line):
+            token = match.group(0)
+            if rule_name == "email_address" and token.lower().endswith(ALLOWED_EMAIL_DOMAINS):
+                continue
+            hits.append(f"{rel_label}:L{line_no} matched {rule_name}")
+            break
+    return hits
+
+
 def scan_opsec_text(rel_label: str, text: str) -> list[str]:
     """Scan UTF-8 text line-by-line and return generic OPSEC pattern violations."""
     hits: list[str] = []
     rules = _build_opsec_rules()
     for line_no, line in enumerate(text.splitlines(), start=1):
-        for rule_name, pattern in rules:
-            for match in pattern.finditer(line):
-                token = match.group(0)
-                if rule_name == "email_address" and token.lower().endswith(ALLOWED_EMAIL_DOMAINS):
-                    continue
-                hits.append(f"{rel_label}:L{line_no} matched {rule_name}")
-                break
+        hits.extend(_scan_opsec_line(rel_label, line_no, line, rules))
     return hits
 
 
@@ -208,12 +226,93 @@ def check_agents_md_text(text: str) -> tuple[bool, list[str], dict[str, Any]]:
     return (len(errors) == 0), errors, metrics
 
 
+def _open_regular_file_no_follow(fpath: Path) -> tuple[BinaryIO | None, str]:
+    """Open a regular file without following symlinks or blocking on FIFOs."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(fpath, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "symlink"
+        return None, "skip"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None, "skip"
+        return os.fdopen(fd, "rb"), "ok"
+    except OSError:
+        os.close(fd)
+        return None, "skip"
+
+
+def _read_bounded_utf8(fpath: Path, max_bytes: int) -> tuple[str | None, str | None]:
+    """Read a regular UTF-8 file up to max_bytes without following symlinks."""
+    fh, status = _open_regular_file_no_follow(fpath)
+    if status == "symlink":
+        return None, "symlink"
+    if status != "ok" or fh is None:
+        return None, "unreadable"
+    try:
+        with fh:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = fh.read(READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    return None, "too_large"
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+    except OSError:
+        return None, "unreadable"
+    try:
+        return raw.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, "invalid_utf8"
+
+
+def _parse_safe_write_path_parts(entry: str) -> tuple[str, ...] | None:
+    """Return normalized POSIX path parts for a safe workspace-relative write path."""
+    if not entry or not entry.strip() or "\x00" in entry:
+        return None
+    raw = entry.strip().replace("\\", "/")
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        return None
+    rel = PurePosixPath(raw)
+    if rel.is_absolute() or ".." in rel.parts:
+        return None
+    return tuple(part for part in rel.parts if part not in ("", "."))
+
+
+def _paths_overlap(parts_a: tuple[str, ...], parts_b: tuple[str, ...]) -> bool:
+    short, long = (parts_a, parts_b) if len(parts_a) <= len(parts_b) else (parts_b, parts_a)
+    return long[: len(short)] == short
+
+
 def check_role_files(base_dir: Path) -> tuple[bool, list[str], dict[str, Any]]:
     """Validate the four role files, required YAML keys, and builder/inspector separation."""
     errors: list[str] = []
-    role_dir = base_dir / ".agents" / "agents"
+    agents_dir = base_dir / ".agents"
+    role_dir = agents_dir / "agents"
+    if agents_dir.is_symlink():
+        return (
+            False,
+            ["Symlink not allowed for role directory: .agents"],
+            {"roles_checked": {}},
+        )
+    if role_dir.is_symlink():
+        return (
+            False,
+            ["Symlink not allowed for role directory: .agents/agents"],
+            {"roles_checked": {}},
+        )
+
     checked: dict[str, list[str]] = {}
     write_paths_by_role: dict[str, set[str]] = {}
+    normalized_parts_by_role: dict[str, dict[str, tuple[str, ...]]] = {}
 
     for fname in REQUIRED_ROLES:
         fpath = role_dir / fname
@@ -223,30 +322,136 @@ def check_role_files(base_dir: Path) -> tuple[bool, list[str], dict[str, Any]]:
         if not fpath.is_file():
             errors.append(f"Missing role file: .agents/agents/{fname}")
             continue
-        try:
-            text = fpath.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
+        text, read_err = _read_bounded_utf8(fpath, MAX_INLINE_READ_BYTES)
+        if read_err == "symlink":
+            errors.append(f"Symlink not allowed for role file: .agents/agents/{fname}")
+            continue
+        if read_err == "invalid_utf8":
             errors.append(f"Role file is not valid UTF-8: .agents/agents/{fname}")
+            continue
+        if read_err == "too_large":
+            errors.append(
+                f"Role file exceeds maximum size ({MAX_INLINE_READ_BYTES} bytes): "
+                f".agents/agents/{fname}"
+            )
+            continue
+        if read_err is not None or text is None:
+            errors.append(f"Role file cannot be read: .agents/agents/{fname}")
             continue
         fm = parse_yaml_frontmatter(text)
         missing = [k for k in REQUIRED_ROLE_KEYS if not fm.get(k)]
         checked[fname] = sorted(fm.keys())
         if missing:
             errors.append(f".agents/agents/{fname} missing YAML keys: {missing}")
-        write_paths_by_role[fname] = set(_parse_frontmatter_list(fm.get("allowed_write_paths", "")))
+        entries = _parse_frontmatter_list(fm.get("allowed_write_paths", ""))
+        write_paths_by_role[fname] = set(entries)
+        norm_map: dict[str, tuple[str, ...]] = {}
+        for entry in entries:
+            parts = _parse_safe_write_path_parts(entry)
+            if parts is None:
+                errors.append(
+                    f".agents/agents/{fname} contains unsafe allowed_write_paths entry: {entry}"
+                )
+            else:
+                norm_map[entry] = parts
+        normalized_parts_by_role[fname] = norm_map
 
-    overlap = sorted(
-        write_paths_by_role.get("builder.md", set())
-        & write_paths_by_role.get("inspector.md", set())
-    )
+    builder_paths = write_paths_by_role.get("builder.md", set())
+    inspector_paths = write_paths_by_role.get("inspector.md", set())
+    overlap = sorted(builder_paths & inspector_paths)
     if overlap:
         errors.append(f"builder.md and inspector.md share allowed_write_paths: {overlap}")
+
+    exact_set = set(overlap)
+    prefix_overlaps: set[tuple[str, str]] = set()
+    builder_norm = normalized_parts_by_role.get("builder.md", {})
+    inspector_norm = normalized_parts_by_role.get("inspector.md", {})
+    for b_entry in sorted(builder_paths):
+        b_parts = builder_norm.get(b_entry)
+        if b_parts is None:
+            continue
+        for i_entry in sorted(inspector_paths):
+            if b_entry == i_entry and b_entry in exact_set:
+                continue
+            i_parts = inspector_norm.get(i_entry)
+            if i_parts is None:
+                continue
+            if _paths_overlap(b_parts, i_parts):
+                prefix_overlaps.add((b_entry, i_entry))
+    if prefix_overlaps:
+        formatted = [f"{b} <-> {i}" for b, i in sorted(prefix_overlaps)]
+        errors.append(
+            f"builder.md and inspector.md have overlapping allowed_write_paths: {formatted}"
+        )
 
     return (len(errors) == 0), errors, {"roles_checked": checked}
 
 
 def _is_binary_bytes(raw: bytes) -> bool:
-    return b"\x00" in raw[:8192]
+    return b"\x00" in raw
+
+
+def _scan_file_opsec(
+    fpath: Path,
+    rel_label: str,
+    rules: list[tuple[str, re.Pattern[str]]],
+) -> tuple[str, list[str]]:
+    """Stream a regular file in chunks to detect binary content, UTF-8 errors, and OPSEC hits."""
+    fh, status = _open_regular_file_no_follow(fpath)
+    if status == "symlink":
+        return "symlink", []
+    if status != "ok" or fh is None:
+        return "binary", []
+
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    file_hits: list[str] = []
+    carry = ""
+    line_no = 1
+    try:
+        with fh:
+            while True:
+                chunk = fh.read(READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if _is_binary_bytes(chunk):
+                    return "binary", []
+                try:
+                    decoded = decoder.decode(chunk, final=False)
+                except UnicodeDecodeError:
+                    return "binary", []
+                if not decoded:
+                    continue
+                buf = carry + decoded
+                parts = buf.splitlines(keepends=True)
+                if not parts:
+                    carry = ""
+                    continue
+                for line in parts[:-1]:
+                    file_hits.extend(
+                        _scan_opsec_line(rel_label, line_no, line.rstrip(_LINE_BREAK_STR), rules)
+                    )
+                    line_no += 1
+                last = parts[-1]
+                if last.endswith(_LINE_BREAK_CHARS):
+                    file_hits.extend(
+                        _scan_opsec_line(rel_label, line_no, last.rstrip(_LINE_BREAK_STR), rules)
+                    )
+                    line_no += 1
+                    carry = ""
+                else:
+                    carry = last
+            try:
+                tail = decoder.decode(b"", final=True)
+            except UnicodeDecodeError:
+                return "binary", []
+            remaining = carry + tail
+            if remaining:
+                for line in remaining.splitlines():
+                    file_hits.extend(_scan_opsec_line(rel_label, line_no, line, rules))
+                    line_no += 1
+    except OSError:
+        return "binary", []
+    return "ok", file_hits
 
 
 def check_opsec_tree(base_dir: Path) -> tuple[bool, list[str], dict[str, Any]]:
@@ -256,6 +461,7 @@ def check_opsec_tree(base_dir: Path) -> tuple[bool, list[str], dict[str, Any]]:
     skipped_binary_files = 0
     skipped_symlinks = 0
     pyc_files = 0
+    rules = _build_opsec_rules()
 
     for root, dirs, files in os.walk(base_dir, topdown=True, followlinks=False):
         root_path = Path(root)
@@ -279,6 +485,9 @@ def check_opsec_tree(base_dir: Path) -> tuple[bool, list[str], dict[str, Any]]:
             if fpath.is_symlink():
                 skipped_symlinks += 1
                 continue
+            if not fpath.is_file():
+                skipped_binary_files += 1
+                continue
             rel = str(fpath.relative_to(base_dir))
             if fpath.suffix in (".pyc", ".pyo"):
                 pyc_files += 1
@@ -287,21 +496,15 @@ def check_opsec_tree(base_dir: Path) -> tuple[bool, list[str], dict[str, Any]]:
             if fpath.suffix in (".pem", ".key"):
                 errors.append(f"Forbidden private key file present: {rel}")
                 continue
-            try:
-                raw = fpath.read_bytes()
-            except OSError:
-                skipped_binary_files += 1
+            status, file_hits = _scan_file_opsec(fpath, rel, rules)
+            if status == "symlink":
+                skipped_symlinks += 1
                 continue
-            if _is_binary_bytes(raw):
-                skipped_binary_files += 1
-                continue
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
+            if status != "ok":
                 skipped_binary_files += 1
                 continue
             scanned_files += 1
-            errors.extend(scan_opsec_text(rel, text))
+            errors.extend(file_hits)
 
     return (
         len(errors) == 0,
@@ -354,8 +557,11 @@ def validate_inspector_verdict(payload: Any) -> tuple[bool, list[str]]:
             errors.append(f"issues[{idx}].numeric_fix must contain concrete numeric/line guidance")
 
     gate_exit = payload.get("deterministic_gate_exit_code")
-    if gate_exit is not None and gate_exit != 0 and verdict == "PASS":
-        errors.append("verdict cannot be PASS when deterministic_gate_exit_code != 0")
+    if gate_exit is not None:
+        if isinstance(gate_exit, bool) or not isinstance(gate_exit, int):
+            errors.append("deterministic_gate_exit_code must be an integer")
+        elif gate_exit != 0 and verdict == "PASS":
+            errors.append("verdict cannot be PASS when deterministic_gate_exit_code != 0")
     if has_p0 and verdict == "PASS":
         errors.append("verdict cannot be PASS when any P0 issue is present")
     if verdict == "FAIL" and len(issues) == 0:
@@ -364,14 +570,47 @@ def validate_inspector_verdict(payload: Any) -> tuple[bool, list[str]]:
     return (len(errors) == 0), errors
 
 
-def _locate_verdict_file(base_dir: Path, configured_path: str | None) -> Path | None:
-    if configured_path:
-        return base_dir / configured_path
+def _resolve_safe_workspace_subpath(
+    base_dir: Path,
+    rel_path: str,
+) -> tuple[Path | None, str | None]:
+    """Validate that a relative subpath stays inside base_dir without crossing symlinks."""
+    if not rel_path or not rel_path.strip() or "\x00" in rel_path:
+        return None, f"Inspector verdict path escapes workspace: {rel_path}"
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        return None, f"Inspector verdict path escapes workspace: {rel_path}"
+    try:
+        base_resolved = base_dir.resolve()
+    except OSError:
+        return None, f"Inspector verdict path escapes workspace: {rel_path}"
+    cur = base_dir
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None, f"Symlink not allowed for inspector verdict: {rel_path}"
+    try:
+        candidate_resolved = cur.resolve()
+    except OSError:
+        return None, f"Inspector verdict path escapes workspace: {rel_path}"
+    if not candidate_resolved.is_relative_to(base_resolved):
+        return None, f"Inspector verdict path escapes workspace: {rel_path}"
+    return cur, None
+
+
+def _locate_verdict_file(
+    base_dir: Path,
+    configured_path: str | None,
+) -> tuple[Path | None, str | None]:
+    if configured_path is not None:
+        return _resolve_safe_workspace_subpath(base_dir, configured_path)
     for rel in DEFAULT_VERDICT_CANDIDATES:
-        candidate = base_dir / rel
-        if candidate.exists() or candidate.is_symlink():
-            return candidate
-    return None
+        candidate, err = _resolve_safe_workspace_subpath(base_dir, rel)
+        if err is not None:
+            return None, err
+        if candidate is not None and (candidate.exists() or candidate.is_symlink()):
+            return candidate, None
+    return None, None
 
 
 def check_inspector_file(
@@ -381,7 +620,9 @@ def check_inspector_file(
     verdict_rel_path: str | None = None,
 ) -> tuple[bool, list[str], dict[str, Any]]:
     """Validate the inspector verdict JSON file if present or required."""
-    target = _locate_verdict_file(base_dir, verdict_rel_path)
+    target, locate_err = _locate_verdict_file(base_dir, verdict_rel_path)
+    if locate_err is not None:
+        return False, [locate_err], {"checked": True}
     if target is None or (not target.exists() and not target.is_symlink()):
         if require_exists:
             label = verdict_rel_path or DEFAULT_VERDICT_CANDIDATES[0]
@@ -393,10 +634,33 @@ def check_inspector_file(
     )
     if target.is_symlink():
         return False, [f"Symlink not allowed for inspector verdict: {rel_label}"], {"checked": True}
+    if not target.is_file():
+        return (
+            False,
+            [f"Inspector verdict path is not a regular file: {rel_label}"],
+            {"checked": True},
+        )
+
+    raw_text, read_err = _read_bounded_utf8(target, MAX_INLINE_READ_BYTES)
+    if read_err == "symlink":
+        return False, [f"Symlink not allowed for inspector verdict: {rel_label}"], {"checked": True}
+    if read_err == "too_large":
+        return (
+            False,
+            [
+                (
+                    f"Inspector verdict file exceeds maximum size "
+                    f"({MAX_INLINE_READ_BYTES} bytes): {rel_label}"
+                )
+            ],
+            {"checked": True},
+        )
+    if read_err is not None or raw_text is None:
+        return False, [f"Invalid JSON in {rel_label}: {read_err}"], {"checked": True}
 
     try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
         return False, [f"Invalid JSON in {rel_label}: {exc}"], {"checked": True}
 
     ok, errs = validate_inspector_verdict(payload)
@@ -488,10 +752,21 @@ def run_gate(
     elif not agents_path.is_file():
         c1_ok, c1_errs, c1_meta = False, ["Missing AGENTS.md"], {}
     else:
-        try:
-            c1_ok, c1_errs, c1_meta = check_agents_md_text(agents_path.read_text(encoding="utf-8"))
-        except UnicodeDecodeError:
+        agents_text, read_err = _read_bounded_utf8(agents_path, MAX_INLINE_READ_BYTES)
+        if read_err == "symlink":
+            c1_ok, c1_errs, c1_meta = False, ["Symlink not allowed for AGENTS.md"], {}
+        elif read_err == "invalid_utf8":
             c1_ok, c1_errs, c1_meta = False, ["AGENTS.md is not valid UTF-8"], {}
+        elif read_err == "too_large":
+            c1_ok, c1_errs, c1_meta = (
+                False,
+                [f"AGENTS.md exceeds maximum size ({MAX_INLINE_READ_BYTES} bytes)"],
+                {},
+            )
+        elif read_err is not None or agents_text is None:
+            c1_ok, c1_errs, c1_meta = False, ["AGENTS.md cannot be read"], {}
+        else:
+            c1_ok, c1_errs, c1_meta = check_agents_md_text(agents_text)
     all_errors.extend(c1_errs)
 
     # Check 2: role_separation_frontmatter
@@ -508,7 +783,7 @@ def run_gate(
     c4_ok, c4_errs, c4_meta = check_inspector_file(
         base_dir,
         require_exists=req_verdict,
-        verdict_rel_path=str(verdict_rel) if verdict_rel else None,
+        verdict_rel_path=str(verdict_rel) if verdict_rel is not None else None,
     )
     all_errors.extend(c4_errs)
 

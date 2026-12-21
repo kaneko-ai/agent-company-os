@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import tempfile
 import time
@@ -99,10 +100,14 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def _write_jsonl_atomic(path: Path, records: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    tmp_path = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     body = "".join(json.dumps(rec, ensure_ascii=True) + "\n" for rec in records)
-    tmp_path.write_text(body, encoding="utf-8")
-    os.replace(tmp_path, path)
+    try:
+        tmp_path.write_text(body, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 @contextmanager
@@ -309,14 +314,24 @@ def _load_timers(timers_path: Path) -> list[dict[str, Any]]:
     raw = json.loads(raw_text)
     if not isinstance(raw, list):
         raise TypeError("timers/timers.json root must be a list")
+    if not all(isinstance(item, dict) for item in raw):
+        raise TypeError("timers/timers.json entries must be objects")
     return raw
 
 
 def _save_timers(timers_path: Path, timers: list[dict[str, Any]]) -> None:
     timers_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = timers_path.with_suffix(timers_path.suffix + f".tmp.{os.getpid()}")
-    tmp_path.write_text(json.dumps(timers, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp_path, timers_path)
+    tmp_path = timers_path.with_suffix(
+        timers_path.suffix + f".tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    )
+    try:
+        tmp_path.write_text(
+            json.dumps(timers, ensure_ascii=True, indent=2) + "\n", encoding="utf-8"
+        )
+        os.replace(tmp_path, timers_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def add_timer(
@@ -330,6 +345,18 @@ def add_timer(
     interval_sec: int = 0,
 ) -> dict[str, Any]:
     """Register a follow_up or schedule timer in timers/timers.json."""
+    clean_timer_id = timer_id.strip() if isinstance(timer_id, str) else ""
+    if not clean_timer_id:
+        raise ValueError("timer_id must be non-empty")
+    if isinstance(due_at_epoch, bool):
+        due_float = math.nan
+    else:
+        try:
+            due_float = float(due_at_epoch)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("due_at_epoch must be a finite number") from exc
+    if not math.isfinite(due_float):
+        raise ValueError("due_at_epoch must be a finite number")
     if category not in ("follow_up", "schedule"):
         raise ValueError("category must be 'follow_up' or 'schedule'")
     if category == "schedule" and interval_sec <= 0:
@@ -339,13 +366,13 @@ def add_timer(
     with _acquire_store_lock(base_dir, "timers_io"):
         timers = _load_timers(timers_path)
         for item in timers:
-            if item.get("timer_id") == timer_id:
+            if item.get("timer_id") == clean_timer_id:
                 return {"ok": True, "deduplicated": True, "timer": item}
 
         entry = {
-            "timer_id": timer_id,
+            "timer_id": clean_timer_id,
             "category": category,
-            "due_at_epoch": float(due_at_epoch),
+            "due_at_epoch": due_float,
             "interval_sec": int(interval_sec) if category == "schedule" else 0,
             "source": source,
             "kind": kind,
@@ -504,6 +531,14 @@ def check_memory_store(base_dir: Path) -> tuple[bool, list[str], dict[str, Any]]
     sizes: dict[str, int] = {}
     total_bytes = 0
 
+    if mem_dir.is_symlink():
+        errors.append("Symlink not allowed for memory directory: memory")
+        return (
+            False,
+            errors,
+            {"files": sizes, "total_bytes": total_bytes, "limit_bytes": MEMORY_MAX_TOTAL_BYTES},
+        )
+
     for fname in MEMORY_REQUIRED_FILES:
         fpath = mem_dir / fname
         if fpath.is_symlink():
@@ -516,6 +551,9 @@ def check_memory_store(base_dir: Path) -> tuple[bool, list[str], dict[str, Any]]
             raw = fpath.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             errors.append(f"Non-UTF-8 memory file: memory/{fname}")
+            continue
+        except OSError as exc:
+            errors.append(f"Unreadable memory file: memory/{fname}: {exc}")
             continue
         bsize = len(raw.encode("utf-8"))
         if bsize == 0:
@@ -540,76 +578,82 @@ def check_live_stores(base_dir: Path) -> tuple[bool, list[str], dict[str, int]]:
     errors: list[str] = []
     counts: dict[str, int] = {}
 
-    inbox_path = base_dir / "inbox" / "events.jsonl"
-    if inbox_path.exists():
-        if inbox_path.is_symlink():
-            errors.append("Symlink not allowed for inbox/events.jsonl")
-        else:
-            try:
-                items = _read_jsonl(inbox_path)
-                for idx, rec in enumerate(items, start=1):
-                    if not isinstance(rec, dict) or not rec.get("dedup_id"):
-                        errors.append(f"inbox/events.jsonl:L{idx} missing dedup_id object")
-                counts["inbox_events"] = len(items)
-            except (
-                OSError,
-                UnicodeDecodeError,
-                json.JSONDecodeError,
-                ValueError,
-                TypeError,
-            ) as exc:
-                errors.append(f"Invalid JSONL in inbox/events.jsonl: {exc}")
+    inbox_dir = base_dir / "inbox"
+    inbox_path = inbox_dir / "events.jsonl"
+    if inbox_dir.is_symlink():
+        errors.append("Symlink not allowed for inbox directory: inbox")
+    elif inbox_path.is_symlink():
+        errors.append("Symlink not allowed for inbox/events.jsonl")
+    elif inbox_path.exists():
+        try:
+            items = _read_jsonl(inbox_path)
+            for idx, rec in enumerate(items, start=1):
+                if not isinstance(rec, dict) or not rec.get("dedup_id"):
+                    errors.append(f"inbox/events.jsonl:L{idx} missing dedup_id object")
+            counts["inbox_events"] = len(items)
+        except (
+            OSError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValueError,
+            TypeError,
+        ) as exc:
+            errors.append(f"Invalid JSONL in inbox/events.jsonl: {exc}")
     else:
         counts["inbox_events"] = 0
 
-    timers_path = base_dir / "timers" / "timers.json"
-    if timers_path.exists():
-        if timers_path.is_symlink():
-            errors.append("Symlink not allowed for timers/timers.json")
-        else:
-            try:
-                raw_text = timers_path.read_text(encoding="utf-8")
-                if not raw_text.strip():
-                    errors.append("Empty JSON file: timers/timers.json")
+    timers_dir = base_dir / "timers"
+    timers_path = timers_dir / "timers.json"
+    if timers_dir.is_symlink():
+        errors.append("Symlink not allowed for timers directory: timers")
+    elif timers_path.is_symlink():
+        errors.append("Symlink not allowed for timers/timers.json")
+    elif timers_path.exists():
+        try:
+            raw_text = timers_path.read_text(encoding="utf-8")
+            if not raw_text.strip():
+                errors.append("Empty JSON file: timers/timers.json")
+            else:
+                raw = json.loads(raw_text)
+                if not isinstance(raw, list):
+                    errors.append("timers/timers.json root must be a list")
                 else:
-                    raw = json.loads(raw_text)
-                    if not isinstance(raw, list):
-                        errors.append("timers/timers.json root must be a list")
-                    else:
-                        for idx, item in enumerate(raw, start=1):
-                            if not isinstance(item, dict) or not item.get("timer_id"):
-                                errors.append(f"timers/timers.json[{idx}] missing timer_id")
-                        counts["timers"] = len(raw)
-            except (
-                OSError,
-                UnicodeDecodeError,
-                json.JSONDecodeError,
-                ValueError,
-                TypeError,
-            ) as exc:
-                errors.append(f"Invalid JSON in timers/timers.json: {exc}")
+                    for idx, item in enumerate(raw, start=1):
+                        if not isinstance(item, dict) or not item.get("timer_id"):
+                            errors.append(f"timers/timers.json[{idx}] missing timer_id")
+                    counts["timers"] = len(raw)
+        except (
+            OSError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValueError,
+            TypeError,
+        ) as exc:
+            errors.append(f"Invalid JSON in timers/timers.json: {exc}")
     else:
         counts["timers"] = 0
 
-    outbox_path = base_dir / "outbox" / "messages.jsonl"
-    if outbox_path.exists():
-        if outbox_path.is_symlink():
-            errors.append("Symlink not allowed for outbox/messages.jsonl")
-        else:
-            try:
-                items = _read_jsonl(outbox_path)
-                for idx, rec in enumerate(items, start=1):
-                    if not isinstance(rec, dict) or not rec.get("dedup_id"):
-                        errors.append(f"outbox/messages.jsonl:L{idx} missing dedup_id object")
-                counts["outbox_messages"] = len(items)
-            except (
-                OSError,
-                UnicodeDecodeError,
-                json.JSONDecodeError,
-                ValueError,
-                TypeError,
-            ) as exc:
-                errors.append(f"Invalid JSONL in outbox/messages.jsonl: {exc}")
+    outbox_dir = base_dir / "outbox"
+    outbox_path = outbox_dir / "messages.jsonl"
+    if outbox_dir.is_symlink():
+        errors.append("Symlink not allowed for outbox directory: outbox")
+    elif outbox_path.is_symlink():
+        errors.append("Symlink not allowed for outbox/messages.jsonl")
+    elif outbox_path.exists():
+        try:
+            items = _read_jsonl(outbox_path)
+            for idx, rec in enumerate(items, start=1):
+                if not isinstance(rec, dict) or not rec.get("dedup_id"):
+                    errors.append(f"outbox/messages.jsonl:L{idx} missing dedup_id object")
+            counts["outbox_messages"] = len(items)
+        except (
+            OSError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValueError,
+            TypeError,
+        ) as exc:
+            errors.append(f"Invalid JSONL in outbox/messages.jsonl: {exc}")
     else:
         counts["outbox_messages"] = 0
 

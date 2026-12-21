@@ -82,7 +82,7 @@ def _evaluate_swap_metrics(
     limit_r = round(float(swap_limit_mb), 2)
     mem_avail_r = round(mem_available_mb, 2) if mem_available_mb is not None else None
 
-    if total_r == 0.0:
+    if total_mb <= 0.0:
         return {
             "status": "disabled",
             "platform": platform_name,
@@ -120,13 +120,27 @@ def _parse_darwin_swapusage(raw: str) -> tuple[float, float, float] | None:
     values: dict[str, float] = {}
     for label in ("total", "used", "free"):
         match = re.search(
-            rf"\b{label}\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([MG])B?\b", raw, re.IGNORECASE
+            rf"\b{label}\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGT]B?|B)\b", raw, re.IGNORECASE
         )
         if not match:
             return None
         amount = float(match.group(1))
         unit = match.group(2).upper()
-        values[label] = amount * 1024.0 if unit == "G" else amount
+        if unit == "B":
+            mb = amount / 1048576.0
+        elif unit in ("K", "KB"):
+            mb = amount / 1024.0
+        elif unit in ("M", "MB"):
+            mb = amount
+        elif unit in ("G", "GB"):
+            mb = amount * 1024.0
+        elif unit in ("T", "TB"):
+            mb = amount * 1048576.0
+        else:
+            return None
+        if not math.isfinite(mb):
+            return None
+        values[label] = mb
     return values["total"], values["used"], values["free"]
 
 
@@ -343,7 +357,15 @@ class CFOGuard:
 
     def _load_or_create_state(self) -> dict[str, Any]:
         if self.state_path.exists():
-            return json.loads(self.state_path.read_text(encoding="utf-8"))
+            try:
+                loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    return loaded
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                pass
+            state = self._default_state()
+            state.setdefault("warnings", []).append("CORRUPT_STATE_RESET")
+            return state
         return self._default_state()
 
     def save_state(self) -> None:
