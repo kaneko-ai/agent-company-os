@@ -1,0 +1,13 @@
+{
+  "project": "example-project",
+  "verdict": "PASS",
+  "round": 1,
+  "inspected_at": "2026-01-01T00:00:00Z",
+  "deterministic_gate_exit_code": 0,
+  "checked_files": [
+    "AGENTS.md",
+    "src/calculator.py"
+  ],
+  "issues": [],
+  "summary": "All deterministic policy, hygiene, and schema checks passed."
+}

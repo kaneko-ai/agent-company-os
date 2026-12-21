@@ -1,0 +1,17 @@
+{
+  "project": "example-project",
+  "verdict": "PASS",
+  "round": 1,
+  "inspected_at": "2026-01-01T00:00:00Z",
+  "deterministic_gate_exit_code": 1,
+  "issues": [
+    {
+      "id": "DEMO-1",
+      "severity": "P0",
+      "file": "AGENTS.md",
+      "evidence": "Missing required Mistakes section",
+      "numeric_fix": "add missing section"
+    }
+  ],
+  "summary": "Intentional invalid PASS verdict containing a P0 issue and non-numeric fix."
+}
