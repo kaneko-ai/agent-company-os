@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-company-os"
+version = "1.1.0"
+description = "Local-first Python guardrails for multi-agent coding workflows: swap limits, deterministic checks, and minimal review bundles."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [
+  {name = "agent-company-os contributors"}
+]
+keywords = ["ai-agents", "multi-agent", "code-review", "developer-tools", "python", "cli", "github-actions"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Quality Assurance",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/kaneko-ai/agent-company-os"
+Repository = "https://github.com/kaneko-ai/agent-company-os"
+Issues = "https://github.com/kaneko-ai/agent-company-os/issues"
+Changelog = "https://github.com/kaneko-ai/agent-company-os/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[project.scripts]
+agent-company-os = "agent_company_os.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
