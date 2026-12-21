@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request: {}
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package and dev tools
+        run: python -m pip install -e ".[dev]"
+      - name: Run Ruff linter
+        run: ruff check .
+      - name: Run Ruff format check
+        run: ruff format --check .
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.11", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package and dev tools
+        run: python -m pip install -e ".[dev]"
+      - name: Run pytest suite
+        run: pytest -v
+      - name: Verify passing-repo demo commands
+        run: |
+          agent-company-os gate --workspace examples/minimal-demo/passing-repo
+          agent-company-os guard --workspace examples/minimal-demo/passing-repo
+          agent-company-os bundle --workspace examples/minimal-demo/passing-repo
+      - name: Verify failing-repo gate exit code
+        shell: bash
+        run: |
+          set +e
+          agent-company-os gate --workspace examples/minimal-demo/failing-repo
+          rc=$?
+          set -e
+          if [ "$rc" -ne 1 ]; then
+            echo "Expected exit code 1 for failing-repo, got $rc"
+            exit 1
+          fi
