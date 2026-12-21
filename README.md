@@ -270,7 +270,7 @@ For full 4-role adoption, copy the root [AGENTS.md](AGENTS.md) template and `.ag
 ## Status, Platform Notes, and Limitations
 
 - **Release status**: Early public release (`v1.1.0`). Runtime code depends only on the Python 3.11+ standard library (`dependencies = []`).
-- **macOS swap probing**: Calls `sysctl -n vm.swapusage` with `shell=False` and parses `M` and `G` units.
+- **macOS swap probing**: Calls `sysctl -n vm.swapusage` with `shell=False` and parses `B`, `K`, `M`, `G`, and `T` units.
 - **Linux swap probing**: Reads `/proc/meminfo` (`SwapTotal`, `SwapFree`, `MemAvailable`) with UTF-8 decoding.
 - **Swap disabled / unknown hosts**: When `SwapTotal == 0`, `guard` reports `status: "disabled"` and exits `0`. On unsupported platforms (such as Windows) or when host metrics cannot be parsed, `guard` reports `status: "unknown"`, sets `effective_max_lanes: 1`, and exits `0` unless `--fail-on-unknown` is passed.
 - **POSIX file locking**: `event_queue.py` relies on `fcntl.flock` and targets macOS and Linux.
